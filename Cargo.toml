@@ -56,6 +56,7 @@ members = [
     "utils/tracers",
     "utils/uriplaylistbin",
 
+    "video/bayer",
     "video/cdg",
     "video/closedcaption",
     "video/dav1d",

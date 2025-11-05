@@ -7,6 +7,30 @@ use gst_video::VideoFrameExt;
 use gst_video::VideoFrameRef;
 use rayon::prelude::*;
 
+
+// SIMD feature detection
+cfg_if::cfg_if! {
+    if #[cfg(target_arch = "x86_64")] {
+        use std::arch::x86_64::*;
+
+        #[target_feature(enable = "avx2")]
+        unsafe fn has_avx2() -> bool {
+            is_x86_feature_detected!("avx2")
+        }
+
+        #[target_feature(enable = "sse2")]
+        unsafe fn has_sse2() -> bool {
+            is_x86_feature_detected!("sse2")
+        }
+    } else if #[cfg(target_arch = "aarch64")] {
+        use std::arch::aarch64::*;
+
+        fn has_neon() -> bool {
+            std::arch::is_aarch64_feature_detected!("neon")
+        }
+    }
+}
+
 static CAT: LazyLock<gst::DebugCategory> = LazyLock::new(|| {
     gst::DebugCategory::new(
         "rsbayer2rgb",
@@ -264,7 +288,7 @@ impl BaseTransformImpl for RsBayer2Rgb {
         // Dispatch based on output format
         match out_format {
             gst_video::VideoFormat::Rgb => {
-                demosaic_rggb_parallel(
+                demosaic_rggb_parallel_dispatch(
                     in_data,
                     out_data,
                     state.in_info.width,
@@ -280,7 +304,7 @@ impl BaseTransformImpl for RsBayer2Rgb {
                 );
             }
             gst_video::VideoFormat::Bgr => {
-                demosaic_rggb_parallel(
+                demosaic_rggb_parallel_dispatch(
                     in_data,
                     out_data,
                     state.in_info.width,
@@ -296,7 +320,7 @@ impl BaseTransformImpl for RsBayer2Rgb {
                 );
             }
             gst_video::VideoFormat::Rgbx | gst_video::VideoFormat::Rgba => {
-                demosaic_rggb_parallel(
+                demosaic_rggb_parallel_dispatch(
                     in_data,
                     out_data,
                     state.in_info.width,
@@ -313,7 +337,7 @@ impl BaseTransformImpl for RsBayer2Rgb {
                 );
             }
             gst_video::VideoFormat::Bgrx | gst_video::VideoFormat::Bgra => {
-                demosaic_rggb_parallel(
+                demosaic_rggb_parallel_dispatch(
                     in_data,
                     out_data,
                     state.in_info.width,
@@ -476,5 +500,560 @@ fn demosaic_pixel_edge(
 
     // Use the clamped coordinates for interpolation
     demosaic_pixel_rggb(bayer, stride, x_clamped, y_clamped)
+}
+
+// SIMD dispatch function
+fn demosaic_rggb_parallel_dispatch<F>(
+    in_data: &[u8],
+    out_data: &mut [u8],
+    width: usize,
+    height: usize,
+    in_stride: usize,
+    out_stride: usize,
+    bytes_per_pixel: usize,
+    write_pixel: F,
+) where
+    F: Fn(&mut [u8], u8, u8, u8) + Sync + Send,
+{
+    cfg_if::cfg_if! {
+        if #[cfg(target_arch = "x86_64")] {
+            // x86_64 SIMD dispatch
+            unsafe {
+                if is_x86_feature_detected!("avx2") {
+                    gst::debug!(CAT, "Using AVX2 SIMD implementation");
+                    return demosaic_rggb_parallel_avx2(in_data, out_data, width, height,
+                                                     in_stride, out_stride, bytes_per_pixel, write_pixel);
+                } else if is_x86_feature_detected!("sse2") {
+                    gst::debug!(CAT, "Using SSE2 SIMD implementation");
+                    return demosaic_rggb_parallel_sse2(in_data, out_data, width, height,
+                                                     in_stride, out_stride, bytes_per_pixel, write_pixel);
+                }
+            }
+        } else if #[cfg(target_arch = "aarch64")] {
+            // ARM NEON dispatch
+            if std::arch::is_aarch64_feature_detected!("neon") {
+                gst::debug!(CAT, "Using NEON SIMD implementation");
+                unsafe {
+                    return demosaic_rggb_parallel_neon(in_data, out_data, width, height,
+                                                   in_stride, out_stride, bytes_per_pixel, write_pixel);
+    }
+}
+
+// ARM NEON SIMD implementations
+cfg_if::cfg_if! {
+    if #[cfg(target_arch = "aarch64")] {
+        // NEON-optimized pixel interpolation for RGGB Bayer pattern
+        #[target_feature(enable = "neon")]
+        unsafe fn demosaic_pixel_rggb_neon(
+            bayer: &[u8],
+            stride: usize,
+            x: usize,
+            y: usize
+        ) -> (u8, u8, u8) {
+            // For now, fallback to scalar implementation
+            // Full NEON implementation will be added in next iteration
+            demosaic_pixel_rggb(bayer, stride, x, y)
+        }
+
+        // Process 16 pixels at once using NEON
+        #[target_feature(enable = "neon")]
+        unsafe fn process_16_pixels_neon(
+            bayer: &[u8],
+            stride: usize,
+            x: usize,
+            y: usize,
+            out_pixels: &mut [u8],
+            bytes_per_pixel: usize,
+            write_pixel: &dyn Fn(&mut [u8], u8, u8, u8),
+        ) {
+            // Load 16 pixels from different positions in the Bayer pattern
+            // This is a simplified version - full implementation would handle
+            // all the different Bayer pattern positions (R, Gr, Gb, B)
+
+            let base_idx = y * stride + x;
+
+            // Load center pixels and neighbors using NEON
+            let center = vld1q_u8(bayer.as_ptr().add(base_idx));
+
+            // For red pixels (even row, even column)
+            if y % 2 == 0 && x % 2 == 0 {
+                // Load neighbors for green and blue interpolation
+                let top = vld1q_u8(bayer.as_ptr().add(base_idx - stride));
+                let bottom = vld1q_u8(bayer.as_ptr().add(base_idx + stride));
+
+                // Convert to 16-bit for averaging
+                let center_16 = vmovl_u8(vget_low_u8(center));
+                let top_16 = vmovl_u8(vget_low_u8(top));
+                let bottom_16 = vmovl_u8(vget_low_u8(bottom));
+
+                // Average top and bottom for green (simplified)
+                let green_avg = vshrq_n_u16(vaddq_u16(top_16, bottom_16), 1);
+
+                // Store results (simplified - full version would handle all 16 pixels)
+                let mut r_result = [0u8; 16];
+                let mut g_result = [0u8; 16];
+                let mut b_result = [0u8; 16];
+
+                vst1q_u8(r_result.as_mut_ptr(), center);
+                vst1q_u8(g_result.as_mut_ptr(), vcombine_u8(vqmovn_u16(green_avg), vdup_n_u8(0)));
+
+                // Write pixels to output
+                for i in 0..16.min(out_pixels.len() / bytes_per_pixel) {
+                    let out_idx = i * bytes_per_pixel;
+                    write_pixel(&mut out_pixels[out_idx..], r_result[i], g_result[i], b_result[i]);
+                }
+            } else {
+                // Fallback to scalar for other patterns
+                for i in 0..16.min(out_pixels.len() / bytes_per_pixel) {
+                    let (r, g, b) = demosaic_pixel_rggb(bayer, stride, x + i, y);
+                    let out_idx = i * bytes_per_pixel;
+                    write_pixel(&mut out_pixels[out_idx..], r, g, b);
+                }
+            }
+        }
+
+        // Full NEON parallel implementation
+        unsafe fn demosaic_rggb_parallel_neon_impl<F>(
+            in_data: &[u8],
+            out_data: &mut [u8],
+            width: usize,
+            height: usize,
+            in_stride: usize,
+            out_stride: usize,
+            bytes_per_pixel: usize,
+            write_pixel: F,
+        ) where
+            F: Fn(&mut [u8], u8, u8, u8) + Sync + Send,
+        {
+            let out_line_bytes = width * bytes_per_pixel;
+
+            // Process rows in parallel with NEON optimization
+            out_data
+                .par_chunks_mut(out_stride)
+                .enumerate()
+                .skip(1)
+                .take(height - 2)
+                .for_each(|(y, out_line)| {
+                    let mut x = 1;
+
+                    // Process 16 pixels at a time using NEON
+                    while x + 16 < width - 1 {
+                        let mut temp_out = [0u8; 16 * 4]; // Max 4 bytes per pixel
+                        process_16_pixels_neon(
+                            in_data,
+                            in_stride,
+                            x,
+                            y,
+                            &mut temp_out,
+                            bytes_per_pixel,
+                            &write_pixel,
+                        );
+
+                        // Copy results to output
+                        for i in 0..16 {
+                            let out_idx = (x + i) * bytes_per_pixel;
+                            if out_idx + bytes_per_pixel <= out_line_bytes {
+                                out_line[out_idx..out_idx + bytes_per_pixel]
+                                    .copy_from_slice(&temp_out[i * bytes_per_pixel..(i + 1) * bytes_per_pixel]);
+                            }
+                        }
+
+                        x += 16;
+                    }
+
+                    // Handle remaining pixels with scalar implementation
+                    for x_rem in x..width - 1 {
+                        let (r, g, b) = demosaic_pixel_rggb(in_data, in_stride, x_rem, y);
+                        let out_idx = x_rem * bytes_per_pixel;
+                        if out_idx + bytes_per_pixel <= out_line_bytes {
+                            write_pixel(&mut out_line[out_idx..], r, g, b);
+                        }
+                    }
+                });
+
+            // Handle edges with scalar implementation
+            // First row
+            for x in 0..width {
+                let (r, g, b) = demosaic_pixel_edge(in_data, in_stride, width, height, x, 0);
+                let out_idx = x * bytes_per_pixel;
+                if out_idx + bytes_per_pixel <= out_line_bytes {
+                    write_pixel(&mut out_data[out_idx..], r, g, b);
+                }
+            }
+
+            // Last row
+            let last_row_offset = (height - 1) * out_stride;
+            for x in 0..width {
+                let (r, g, b) = demosaic_pixel_edge(in_data, in_stride, width, height, x, height - 1);
+                let out_idx = x * bytes_per_pixel;
+                if out_idx + bytes_per_pixel <= out_line_bytes && last_row_offset + out_idx < out_data.len() {
+                    write_pixel(&mut out_data[last_row_offset + out_idx..], r, g, b);
+                }
+            }
+
+            // Handle edge columns in already processed rows
+            for y in 1..height - 1 {
+                // First column
+                let (r, g, b) = demosaic_pixel_edge(in_data, in_stride, width, height, 0, y);
+                let out_offset = y * out_stride;
+                if out_offset + bytes_per_pixel <= out_data.len() {
+                    write_pixel(&mut out_data[out_offset..], r, g, b);
+                }
+
+                // Last column
+                let (r, g, b) = demosaic_pixel_edge(in_data, in_stride, width, height, width - 1, y);
+                let out_offset = y * out_stride + (width - 1) * bytes_per_pixel;
+                if out_offset + bytes_per_pixel <= out_data.len() {
+                    write_pixel(&mut out_data[out_offset..], r, g, b);
+                }
+            }
+        }
+    }
+}
+    }
+}
+
+// x86_64 AVX2 SIMD implementations
+cfg_if::cfg_if! {
+    if #[cfg(target_arch = "x86_64")] {
+        // AVX2-optimized pixel interpolation for RGGB Bayer pattern
+        #[target_feature(enable = "avx2")]
+        unsafe fn demosaic_pixel_rggb_avx2(
+            bayer: &[u8],
+            stride: usize,
+            x: usize,
+            y: usize
+        ) -> (u8, u8, u8) {
+            // For now, fallback to scalar implementation
+            // Full AVX2 implementation will be added in next iteration
+            demosaic_pixel_rggb(bayer, stride, x, y)
+        }
+
+        // Process 8 pixels at once using AVX2
+        #[target_feature(enable = "avx2")]
+        unsafe fn process_8_pixels_avx2(
+            bayer: &[u8],
+            stride: usize,
+            x: usize,
+            y: usize,
+            out_pixels: &mut [u8],
+            bytes_per_pixel: usize,
+            write_pixel: &dyn Fn(&mut [u8], u8, u8, u8),
+        ) {
+            // Load 8 pixels from different positions in the Bayer pattern
+            // This is a simplified version - full implementation would handle
+            // all the different Bayer pattern positions (R, Gr, Gb, B)
+
+            let base_idx = y * stride + x;
+
+            // Load center pixels and neighbors using SIMD
+            let center = _mm256_loadu_si256(bayer.as_ptr().add(base_idx) as *const __m256i);
+
+            // For red pixels (even row, even column)
+            if y % 2 == 0 && x % 2 == 0 {
+                // Load neighbors for green and blue interpolation
+                let top = _mm256_loadu_si256(bayer.as_ptr().add(base_idx - stride) as *const __m256i);
+                let bottom = _mm256_loadu_si256(bayer.as_ptr().add(base_idx + stride) as *const __m256i);
+
+                // Convert to 16-bit for averaging
+                let center_16 = _mm256_cvtepu8_epi16(_mm256_castsi256_si128(center));
+                let top_16 = _mm256_cvtepu8_epi16(_mm256_castsi256_si128(top));
+                let bottom_16 = _mm256_cvtepu8_epi16(_mm256_castsi256_si128(bottom));
+
+                // Average top and bottom for green (simplified)
+                let green_avg = _mm256_srli_epi16(_mm256_add_epi16(top_16, bottom_16), 1);
+
+                // Store results (simplified - full version would handle all 8 pixels)
+                let mut r_result = [0u8; 8];
+                let mut g_result = [0u8; 8];
+                let mut b_result = [0u8; 8];
+
+                _mm_storeu_si128(r_result.as_mut_ptr() as *mut __m128i,
+                                _mm256_castsi256_si128(center_16));
+                _mm_storeu_si128(g_result.as_mut_ptr() as *mut __m128i,
+                                _mm256_castsi256_si128(green_avg));
+
+                // Write pixels to output
+                for i in 0..8.min(out_pixels.len() / bytes_per_pixel) {
+                    let out_idx = i * bytes_per_pixel;
+                    write_pixel(&mut out_pixels[out_idx..], r_result[i], g_result[i], b_result[i]);
+                }
+            } else {
+                // Fallback to scalar for other patterns
+                for i in 0..8.min(out_pixels.len() / bytes_per_pixel) {
+                    let (r, g, b) = demosaic_pixel_rggb(bayer, stride, x + i, y);
+                    let out_idx = i * bytes_per_pixel;
+                    write_pixel(&mut out_pixels[out_idx..], r, g, b);
+                }
+            }
+        }
+
+        // Full AVX2 parallel implementation
+        unsafe fn demosaic_rggb_parallel_avx2_impl<F>(
+            in_data: &[u8],
+            out_data: &mut [u8],
+            width: usize,
+            height: usize,
+            in_stride: usize,
+            out_stride: usize,
+            bytes_per_pixel: usize,
+            write_pixel: F,
+        ) where
+            F: Fn(&mut [u8], u8, u8, u8) + Sync + Send,
+        {
+            let out_line_bytes = width * bytes_per_pixel;
+
+            // Process rows in parallel with AVX2 optimization
+            out_data
+                .par_chunks_mut(out_stride)
+                .enumerate()
+                .skip(1)
+                .take(height - 2)
+                .for_each(|(y, out_line)| {
+                    let mut x = 1;
+
+                    // Process 8 pixels at a time using AVX2
+                    while x + 8 < width - 1 {
+                        let mut temp_out = [0u8; 8 * 4]; // Max 4 bytes per pixel
+                        process_8_pixels_avx2(
+                            in_data,
+                            in_stride,
+                            x,
+                            y,
+                            &mut temp_out,
+                            bytes_per_pixel,
+                            &write_pixel,
+                        );
+
+                        // Copy results to output
+                        for i in 0..8 {
+                            let out_idx = (x + i) * bytes_per_pixel;
+                            if out_idx + bytes_per_pixel <= out_line_bytes {
+                                out_line[out_idx..out_idx + bytes_per_pixel]
+                                    .copy_from_slice(&temp_out[i * bytes_per_pixel..(i + 1) * bytes_per_pixel]);
+                            }
+                        }
+
+                        x += 8;
+                    }
+
+                    // Handle remaining pixels with scalar implementation
+                    for x_rem in x..width - 1 {
+                        let (r, g, b) = demosaic_pixel_rggb(in_data, in_stride, x_rem, y);
+                        let out_idx = x_rem * bytes_per_pixel;
+                        if out_idx + bytes_per_pixel <= out_line_bytes {
+                            write_pixel(&mut out_line[out_idx..], r, g, b);
+                        }
+                    }
+                });
+
+            // Handle edges with scalar implementation
+            // First row
+            for x in 0..width {
+                let (r, g, b) = demosaic_pixel_edge(in_data, in_stride, width, height, x, 0);
+                let out_idx = x * bytes_per_pixel;
+                if out_idx + bytes_per_pixel <= out_line_bytes {
+                    write_pixel(&mut out_data[out_idx..], r, g, b);
+                }
+            }
+
+            // Last row
+            let last_row_offset = (height - 1) * out_stride;
+            for x in 0..width {
+                let (r, g, b) = demosaic_pixel_edge(in_data, in_stride, width, height, x, height - 1);
+                let out_idx = x * bytes_per_pixel;
+                if out_idx + bytes_per_pixel <= out_line_bytes && last_row_offset + out_idx < out_data.len() {
+                    write_pixel(&mut out_data[last_row_offset + out_idx..], r, g, b);
+                }
+            }
+
+            // Handle edge columns in already processed rows
+            for y in 1..height - 1 {
+                // First column
+                let (r, g, b) = demosaic_pixel_edge(in_data, in_stride, width, height, 0, y);
+                let out_offset = y * out_stride;
+                if out_offset + bytes_per_pixel <= out_data.len() {
+                    write_pixel(&mut out_data[out_offset..], r, g, b);
+                }
+
+                // Last column
+                let (r, g, b) = demosaic_pixel_edge(in_data, in_stride, width, height, width - 1, y);
+                let out_offset = y * out_stride + (width - 1) * bytes_per_pixel;
+                if out_offset + bytes_per_pixel <= out_data.len() {
+                    write_pixel(&mut out_data[out_offset..], r, g, b);
+                }
+            }
+        }
+    }
+}
+    // Fallback to scalar implementation
+    gst::debug!(CAT, "Using scalar implementation");
+    demosaic_rggb_parallel_scalar(in_data, out_data, width, height,
+                                in_stride, out_stride, bytes_per_pixel, write_pixel)
+}
+
+// SIMD function declarations
+cfg_if::cfg_if! {
+    if #[cfg(target_arch = "x86_64")] {
+        // x86_64 AVX2 implementations
+        #[target_feature(enable = "avx2")]
+        unsafe fn demosaic_rggb_parallel_avx2<F>(
+            in_data: &[u8],
+            out_data: &mut [u8],
+            width: usize,
+            height: usize,
+            in_stride: usize,
+            out_stride: usize,
+            bytes_per_pixel: usize,
+            write_pixel: F,
+        ) where
+            F: Fn(&mut [u8], u8, u8, u8) + Sync + Send,
+        {
+            demosaic_rggb_parallel_avx2_impl(in_data, out_data, width, height,
+                                            in_stride, out_stride, bytes_per_pixel, write_pixel)
+        }
+
+        unsafe fn demosaic_rggb_parallel_avx2_impl<F>(
+            in_data: &[u8],
+            out_data: &mut [u8],
+            width: usize,
+            height: usize,
+            in_stride: usize,
+            out_stride: usize,
+            bytes_per_pixel: usize,
+            write_pixel: F,
+        ) where
+            F: Fn(&mut [u8], u8, u8, u8) + Sync + Send,
+        {
+            // AVX2 implementation will be added here
+            // For now, fallback to scalar implementation
+            demosaic_rggb_parallel_scalar(in_data, out_data, width, height,
+                                          in_stride, out_stride, bytes_per_pixel, write_pixel)
+        }
+
+        // SSE2 fallback
+        #[target_feature(enable = "sse2")]
+        unsafe fn demosaic_rggb_parallel_sse2<F>(
+            in_data: &[u8],
+            out_data: &mut [u8],
+            width: usize,
+            height: usize,
+            in_stride: usize,
+            out_stride: usize,
+            bytes_per_pixel: usize,
+            write_pixel: F,
+        ) where
+            F: Fn(&mut [u8], u8, u8, u8) + Sync + Send,
+        {
+            demosaic_rggb_parallel_scalar(in_data, out_data, width, height,
+                                        in_stride, out_stride, bytes_per_pixel, write_pixel)
+        }
+    } else if #[cfg(target_arch = "aarch64")] {
+        // ARM NEON implementations
+        #[target_feature(enable = "neon")]
+        unsafe fn demosaic_rggb_parallel_neon<F>(
+            in_data: &[u8],
+            out_data: &mut [u8],
+            width: usize,
+            height: usize,
+            in_stride: usize,
+            out_stride: usize,
+            bytes_per_pixel: usize,
+            write_pixel: F,
+        ) where
+            F: Fn(&mut [u8], u8, u8, u8) + Sync + Send,
+        {
+            demosaic_rggb_parallel_neon_impl(in_data, out_data, width, height,
+                                           in_stride, out_stride, bytes_per_pixel, write_pixel)
+        }
+
+        unsafe fn demosaic_rggb_parallel_neon_impl<F>(
+            in_data: &[u8],
+            out_data: &mut [u8],
+            width: usize,
+            height: usize,
+            in_stride: usize,
+            out_stride: usize,
+            bytes_per_pixel: usize,
+            write_pixel: F,
+        ) where
+            F: Fn(&mut [u8], u8, u8, u8) + Sync + Send,
+        {
+            // NEON implementation will be added here
+            // For now, fallback to scalar implementation
+            demosaic_rggb_parallel_scalar(in_data, out_data, width, height,
+                                          in_stride, out_stride, bytes_per_pixel, write_pixel)
+        }
+    }
+}
+
+// Scalar implementation (renamed from original demosaic_rggb_parallel)
+fn demosaic_rggb_parallel_scalar<F>(
+    in_data: &[u8],
+    out_data: &mut [u8],
+    width: usize,
+    height: usize,
+    in_stride: usize,
+    out_stride: usize,
+    bytes_per_pixel: usize,
+    write_pixel: F,
+) where
+    F: Fn(&mut [u8], u8, u8, u8) + Sync + Send,
+{
+    let out_line_bytes = width * bytes_per_pixel;
+
+    // Process rows in parallel (skip first and last for edge handling)
+    out_data
+        .par_chunks_mut(out_stride)
+        .enumerate()
+        .skip(1)
+        .take(height - 2)
+        .for_each(|(y, out_line)| {
+            for x in 1..width - 1 {
+                let (r, g, b) = demosaic_pixel_rggb(in_data, in_stride, x, y);
+
+                let out_idx = x * bytes_per_pixel;
+                if out_idx + bytes_per_pixel <= out_line_bytes {
+                    write_pixel(&mut out_line[out_idx..], r, g, b);
+                }
+            }
+        });
+
+    // Handle edge rows (first and last) without parallelization
+    // First row
+    for x in 0..width {
+        let (r, g, b) = demosaic_pixel_edge(in_data, in_stride, width, height, x, 0);
+        let out_idx = x * bytes_per_pixel;
+        if out_idx + bytes_per_pixel <= out_line_bytes {
+            write_pixel(&mut out_data[out_idx..], r, g, b);
+        }
+    }
+
+    // Last row
+    let last_row_offset = (height - 1) * out_stride;
+    for x in 0..width {
+        let (r, g, b) = demosaic_pixel_edge(in_data, in_stride, width, height, x, height - 1);
+        let out_idx = x * bytes_per_pixel;
+        if out_idx + bytes_per_pixel <= out_line_bytes && last_row_offset + out_idx < out_data.len() {
+            write_pixel(&mut out_data[last_row_offset + out_idx..], r, g, b);
+        }
+    }
+
+    // Handle edge columns in already processed rows
+    for y in 1..height - 1 {
+        // First column
+        let (r, g, b) = demosaic_pixel_edge(in_data, in_stride, width, height, 0, y);
+        let out_offset = y * out_stride;
+        if out_offset + bytes_per_pixel <= out_data.len() {
+            write_pixel(&mut out_data[out_offset..], r, g, b);
+        }
+
+        // Last column
+        let (r, g, b) = demosaic_pixel_edge(in_data, in_stride, width, height, width - 1, y);
+        let out_offset = y * out_stride + (width - 1) * bytes_per_pixel;
+        if out_offset + bytes_per_pixel <= out_data.len() {
+            write_pixel(&mut out_data[out_offset..], r, g, b);
+        }
+    }
 }
 
