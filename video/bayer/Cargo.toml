@@ -16,7 +16,7 @@ parking_lot = "0.12"
 rayon = "1.11.0"
 gst-base.workspace = true
 cfg-if = "1.0"
-opencv = "0.97.1"
+opencv = { version = "0.97.1", features = ["clang-runtime", "imgproc"] }
 
 [dev-dependencies]
 gst-check.workspace = true
